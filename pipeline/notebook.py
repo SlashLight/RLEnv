@@ -58,8 +58,11 @@ def summary(state, report=None):
     usage = facts.get("usage", state.get("usage"))
     if usage:
         reliable = "подтверждён" if usage.get("usage_reliable") else "неподтверждён / нижняя граница"
-        lines.append(f"Токены: {usage.get('total_tokens', 'нет данных')} / "
-                     f"{usage.get('token_budget', 'нет данных')} · расход {reliable}")
+        context = ["нет данных" if usage.get(key) is None else str(usage[key])
+                   for key in ("context_tokens", "context_window")]
+        lines.append("Контекст модели (оценка pi): " + " / ".join(context))
+        lines.append(f"Суммарный расход: {usage.get('total_tokens', 'нет данных')} токенов "
+                     f"· расход {reliable}")
         cost = usage.get("cost") or {}
         value = cost.get("value")
         lines.append("Стоимость: " + ("нет данных" if value is None else
@@ -103,6 +106,7 @@ class Observer:
         self.api, self.run_id = api, run_id
         self.after = 0
         self.message = ""
+        self.thinking = ""
         self.calls = {}
         self.current = ""
         self.last_shown = None
@@ -144,12 +148,16 @@ class Observer:
                 steps.append(f"⚠ Неполные свидетельства в событии #{seq}")
             if kind == "message_start" and (data.get("message") or {}).get("role") == "assistant":
                 self.message = ""
+                self.thinking = ""
                 self.current = "Агент готовит ответ"
             elif kind == "message_update":
                 update = data.get("assistantMessageEvent") or {}
                 if update.get("type") == "text_delta":
                     self.message = (self.message + update.get("delta", ""))[-1000:]
                     self.current = "Агент: " + short(self.message[-180:])
+                elif update.get("type") == "thinking_delta":
+                    self.thinking = (self.thinking + update.get("delta", ""))[-1000:]
+                    self.current = "Агент рассуждает: " + short(self.thinking[-180:])
                 elif update.get("type") == "toolcall_start":
                     self.current = "Агент готовит вызов " + short(update.get("toolName", "инструмента"))
             elif kind == "message_end" and (data.get("message") or {}).get("role") == "assistant":
@@ -237,7 +245,65 @@ class Observer:
             _, event_errors = read_records(self.run_dir / "events.jsonl")
             raw_errors += event_errors
         raw_by_line = dict(zip(raw_lines, raw))
+        blocks.append("<p>Контекст оценивается pi относительно окна выбранной модели; "
+                      "при заполнении pi автоматически сжимает историю. Суммарный расход "
+                      "ниже — статистика всех запросов, а не лимит контекста. "
+                      "Reasoning входит в выход, повторно не прибавляется.</p>")
+        rows, conversation = [], []
+        total, request = 0, 0
         for event in self.events:
+            if event["type"] != "message_end":
+                continue
+            record = raw_by_line.get(event.get("raw_line"), event.get("data") or {})
+            message = record.get("message") or {}
+            role = message.get("role")
+            if role not in {"assistant", "toolResult", "user"}:
+                continue
+            usage = message.get("usage") or {}
+            if role == "assistant" and usage.get("totalTokens", 0) > 0:
+                request += 1
+                total += usage["totalTokens"]
+                prompt = sum(usage.get(key, 0) for key in ("input", "cacheRead", "cacheWrite"))
+                reasoning = usage.get("reasoning", "нет данных")
+                rows.append("<tr>" + "".join(f"<td>{escape(str(value))}</td>" for value in (
+                    request, event["seq"], prompt, usage.get("output", "нет данных"),
+                    reasoning, total)) + "</tr>")
+            label = {"assistant": "Агент", "toolResult": "Результат инструмента",
+                     "user": "Промпт"}[role]
+            title = f"#{event['seq']} · {event.get('ts', '')} · {label}"
+            if message.get("toolName"):
+                title += " · " + str(message["toolName"])
+            conversation.append("<details><summary>" + escape(title) + "</summary>")
+            parts = message.get("content") or []
+            if isinstance(parts, str):
+                conversation.append(_pre(parts))
+                parts = []
+            for part in parts:
+                if part.get("type") == "thinking":
+                    conversation.append("<details><summary>Reasoning модели</summary>"
+                                        + _pre(part.get("thinking", "")) + "</details>")
+                elif part.get("type") == "text":
+                    conversation.append(_pre(part.get("text", "")))
+                elif part.get("type") == "toolCall":
+                    conversation.append("<p>Вызов: " + escape(str(part.get("name", "?")))
+                                        + "</p>" + _pre(part.get("arguments", {})))
+            if message.get("errorMessage"):
+                conversation.append(_pre(message["errorMessage"]))
+            conversation.append("</details>")
+        blocks.append("<details><summary>Токены по завершённым запросам</summary>"
+                      "<table><thead><tr><th>Запрос</th><th>Событие</th><th>Вход, с кэшем</th>"
+                      "<th>Выход</th><th>Из него reasoning</th><th>Накоплено</th>"
+                      "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></details>")
+        blocks.extend(conversation)
+        if self.thinking:
+            blocks.append("<details><summary>Последний потоковый фрагмент reasoning (до 1000 символов)"
+                          "</summary>" + _pre(self.thinking) + "</details>")
+        blocks.append("<details><summary>Технические события и исходные свидетельства</summary>"
+                      "<p>Потоковые дельты не дублируются здесь; полный поток сохранён "
+                      "в events.jsonl и raw/rpc.jsonl.</p>")
+        for event in self.events:
+            if event["type"] in {"message_update", "tool_execution_update"}:
+                continue
             title = (f"#{event['seq']} · {event.get('ts', 'время неизвестно')} · "
                      f"{event.get('source', '?')} · {event.get('type', '?')}")
             blocks.append("<details><summary>" + escape(title) + "</summary>")
@@ -257,9 +323,13 @@ class Observer:
             blocks.append("</details>")
         if not self.events:
             blocks.append("<p>Сохранённые события отсутствуют; это не результат проверки.</p>")
+        blocks.append("</details>")
         for label, value in (("Состояние, проверки, бюджеты и usage", self.state),
                              ("Итоговый отчёт", self.report)):
+            if label == "Итоговый отчёт" and isinstance(value, dict):
+                value = {key: item for key, item in value.items() if key != "event_details"}
             blocks.append("<details><summary>" + label + "</summary>" + _pre(value) + "</details>")
+        blocks.append("<p>Полный отчёт с событиями: report.json; исходные записи: raw/rpc.jsonl.</p>")
         warnings = self.warnings + (["Неполные исходные свидетельства: " + str(raw_errors)]
                                     if raw_errors else [])
         if warnings:

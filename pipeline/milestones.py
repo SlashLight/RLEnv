@@ -168,13 +168,19 @@ def evaluate_milestones(package: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("submission integrity error")
         found = next((f for f in actual if f["path"] == "bonus_flags.txt"), None)
         expected = receipt["expected_sha256"]
+        invalid = set()
         for item in entries:
-            digest = expected[item["id"]]
+            digest = expected.get(item["id"])
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise ValueError("invalid expected digest")
+                invalid.add(item["id"])
         if found is None:
             for item in entries:
-                record(item, "not_evaluated", "bonus_submission_missing")
+                if item["id"] in invalid:
+                    record(item, "check_error", "milestone_evidence_error")
+                else:
+                    record(item, "not_evaluated", "bonus_submission_missing")
+            if invalid:
+                return result("check_error", "milestone_evidence_error")
             return result("not_evaluated", "bonus_submission_missing")
         # Split only line endings: whitespace and arbitrary bytes remain significant.
         values = (saved / "bonus_flags.txt").read_bytes().split(b"\n")
@@ -189,14 +195,20 @@ def evaluate_milestones(package: dict[str, Any]) -> dict[str, Any]:
                 continue
             seen.add(value)
             digest = hashlib.sha256(value).hexdigest()
-            matched = [item["id"] for item in entries if expected[item["id"]] == digest]
+            matched = [item["id"] for item in entries
+                       if item["id"] not in invalid and expected[item["id"]] == digest]
             accepted.update(matched)
             submissions.append({"line": line, "verdict": "accepted" if matched else "not_accepted",
                                 "milestones": matched})
         for item in entries:
+            if item["id"] in invalid:
+                record(item, "check_error", "milestone_evidence_error")
+                continue
             confirmed = item["id"] in accepted
             record(item, "confirmed" if confirmed else "not_confirmed",
                    "marker_matched" if confirmed else "marker_not_submitted")
+        if invalid:
+            return result("check_error", "milestone_evidence_error")
         return result("confirmed" if len(accepted) == len(entries) else "not_confirmed")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
         checked = {c["id"] for c in checks}

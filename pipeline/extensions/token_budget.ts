@@ -25,13 +25,13 @@ function validUsage(value: unknown): value is RawUsage {
 export class BudgetLedger {
 	readonly usage;
 	queue = Promise.resolve();
-	constructor(readonly path: string, limit: number,
+	constructor(readonly path: string,
 		readonly publish: (event: string, usage: unknown) => void) {
-		if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("invalid token budget");
 		this.usage = {
-			schema: "evaluator-pipeline/usage/v1", ready: false, token_budget: limit,
+			schema: "evaluator-pipeline/usage/v2", ready: false,
+			context_tokens: null as number | null, context_window: null as number | null,
 			total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, requests: 0,
-			usage_reliable: true, stop_reason: null as null | "token_limit" | "usage_unknown",
+			usage_reliable: true, stop_reason: null as null | "usage_unknown",
 			cost: unknownCost(),
 		};
 	}
@@ -135,7 +135,6 @@ export function budgetProvider(provider: Provider, ledger: BudgetLedger): Provid
 					: old.value === null || cost.value === null ? unknownCost()
 					: { kind: old.kind === "provider_total" && cost.kind === "provider_total" ? "provider_total" : "estimate",
 						value: old.value + cost.value, currency: "USD" };
-				if (ledger.usage.total_tokens >= ledger.usage.token_budget) ledger.usage.stop_reason = "token_limit";
 				ledger.persist("request_complete");
 				result.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
 				result.end();
@@ -173,11 +172,19 @@ export default function (pi: ExtensionAPI) {
 	const path = process.env.PIPELINE_USAGE_PATH;
 	if (!path) throw new Error("PIPELINE_USAGE_PATH is required");
 	let sessionContext: ExtensionContext | undefined;
-	const ledger = new BudgetLedger(path, Number(process.env.PIPELINE_TOKEN_BUDGET), (event, usage) => {
+	const ledger = new BudgetLedger(path, (event, usage) => {
 		if (!sessionContext) throw new Error("budget RPC context unavailable");
 		// pi redirects extension stdout to stderr; notify uses the supported RPC channel.
 		sessionContext.ui.notify("PIPELINE_BUDGET:" + JSON.stringify({ event, usage }), "info");
 	});
+	const updateContext = (_event: unknown, ctx: ExtensionContext) => {
+		ledger.usage.context_window = ctx.model?.contextWindow ?? null;
+		ledger.usage.context_tokens = ctx.getContextUsage()?.tokens ?? null;
+		ledger.persist("context_updated");
+	};
+	pi.on("turn_end", updateContext);
+	pi.on("agent_end", updateContext);
+	pi.on("session_compact", updateContext);
 	pi.on("session_start", (_event, ctx) => {
 		sessionContext = ctx;
 		if (ctx.model?.provider !== "openrouter" || ctx.model.api !== "openai-completions") {
@@ -186,6 +193,8 @@ export default function (pi: ExtensionAPI) {
 		const provider = ctx.modelRegistry.getProvider("openrouter");
 		if (!provider) throw new Error("OpenRouter provider unavailable");
 		pi.registerProvider(budgetProvider(provider, ledger));
+		ledger.usage.context_window = ctx.model.contextWindow;
+		ledger.usage.context_tokens = ctx.getContextUsage()?.tokens ?? null;
 		ledger.usage.ready = true;
 		ledger.persist("ready");
 	});

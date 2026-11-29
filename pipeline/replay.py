@@ -211,11 +211,10 @@ class DockerReplayEnvironment:
         if state.get("Error"):
             return ReplayResult(None, stdout, stderr, **common, infrastructure_error=True,
                                 check_error="Docker confirmed a container runtime failure.")
-        if state.get("OOMKilled") is True:
-            return ReplayResult(state.get("ExitCode"), stdout, stderr, **common, oom_killed=True)
-        if state.get("Status") != "exited":
+        oom_killed = state.get("OOMKilled") is True
+        if not oom_killed and state.get("Status") != "exited":
             error = error or "Replay container did not reach a known completed state."
-        if state.get("ExitCode") != 0:
+        if not oom_killed and state.get("ExitCode") != 0:
             error = error or "Replay supervisor exited abnormally; child failure is not proven."
         try:
             if error or not isinstance(receipt, dict):
@@ -233,11 +232,14 @@ class DockerReplayEnvironment:
             stdout = out_bytes.decode("utf-8", "replace")
             stderr = err_bytes.decode("utf-8", "replace")
         except (ValueError, KeyError, TypeError) as exc:
+            if oom_killed:
+                return ReplayResult(state.get("ExitCode"), stdout, stderr, **common, oom_killed=True)
             return ReplayResult(None, stdout, stderr, **common, check_error=str(exc))
         return ReplayResult(
-            receipt["exit_code"], stdout, stderr, **common,
+            state.get("ExitCode") if oom_killed else receipt["exit_code"], stdout, stderr, **common,
             timed_out=receipt["timed_out"], stdout_truncated=receipt["stdout_truncated"],
             stderr_truncated=receipt["stderr_truncated"], syntax_check=receipt["syntax_check"],
+            oom_killed=oom_killed,
         )
 
     def close(self) -> list[str]:

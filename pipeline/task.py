@@ -62,7 +62,12 @@ class Task:
 
 
 def load_task(task_id: str, tasks_dir: Path) -> Task:
+    if (not isinstance(task_id, str) or not task_id or task_id in {".", ".."}
+            or any(char in task_id for char in ("/", "\\", "\0"))):
+        raise TaskError(f"invalid task id: {task_id!r}")
     path = Path(tasks_dir) / task_id
+    if not path.resolve().is_relative_to(Path(tasks_dir).resolve()):
+        raise TaskError(f"task path escapes tasks directory: {task_id!r}")
     manifest_path = path / "task.yaml"
     if not manifest_path.exists():
         raise TaskError(f"unknown task {task_id!r}: {manifest_path} not found")

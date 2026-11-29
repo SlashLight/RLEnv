@@ -70,7 +70,6 @@ class PiSession:
         if self.local:
             env.update({
                 "PIPELINE_LOCAL": "1",
-                "PIPELINE_TOKEN_BUDGET": str(self.cfg.limits.token_budget),
                 "PIPELINE_USAGE_PATH": str(self.usage_path.resolve()),
             })
         (self.run_dir / "pi-home").mkdir(exist_ok=True)
@@ -121,8 +120,8 @@ class PiSession:
         self._prepare_auth_dir(env)
         if self.local:
             self.usage_path.write_text(json.dumps({
-                "schema": "evaluator-pipeline/usage/v1", "ready": False,
-                "token_budget": self.cfg.limits.token_budget, "total_tokens": 0,
+                "schema": "evaluator-pipeline/usage/v2", "ready": False,
+                "context_tokens": None, "context_window": None, "total_tokens": 0,
                 "prompt_tokens": 0, "completion_tokens": 0, "requests": 0,
                 "usage_reliable": True, "stop_reason": None,
                 "cost": {"kind": "unknown", "value": None, "currency": "USD"},
@@ -198,10 +197,9 @@ class PiSession:
             if record.get("event") == "ready" and usage.get("ready") is True:
                 self._budget_ready.set()
             reason = usage.get("stop_reason")
-            if reason in ("token_limit", "usage_unknown"):
+            if reason == "usage_unknown":
                 self.budget_stop_reason = reason
-                if reason == "usage_unknown":
-                    self.api_error = "provider usage is unknown; further requests are forbidden"
+                self.api_error = "provider usage is unknown; further requests are forbidden"
             return
         if kind == "response":
             request_id = record.get("id")
