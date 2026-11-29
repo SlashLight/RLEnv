@@ -1,44 +1,87 @@
-"""Execute only the observation cell with fake APIs and display, never a run."""
+"""Exercise the notebook's safe sample through an actual loopback receiver."""
 import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
+from pipeline.langfuse_sample import launch_sample
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_sample_exports_live_and_preserves_result(tmp_path, monkeypatch, available):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.setenv("TEST_SAMPLE_SECRET", "secret-sample-value")
+    monkeypatch.setenv("LANGFUSE_PROJECT_ID", "sample-project")
+    pi = tmp_path / "pi"
+    pi.write_text(f"#!{sys.executable}\n" + """
+import json
+import time
+from pathlib import Path
 
-def test_local_observation_cell_discloses_saved_checks_and_escaped_details(tmp_path, capsys):
-    from pipeline.notebook import Observer
+def emit(kind, **values):
+    print(json.dumps({'type': kind, **values}), flush=True)
 
-    notebook = json.loads(Path('notebooks/evaluator-pipeline.ipynb').read_text())
-    source = next(''.join(cell['source']) for cell in notebook['cells']
-                  if cell['cell_type'] == 'code' and 'observer.watch' in ''.join(cell['source']))
-    displayed = []
-    record = {'schema': 'evaluator-pipeline/event/v2', 'run_id': 'r1', 'seq': 1,
-              'ts': '2026-11-14T10:00:00Z', 'source': 'pi', 'type': 'message_end',
-              'data': {'message': {'role': 'assistant',
-                                   'content': '<script>claim</script>' + 'x' * 1000}},
-              'incomplete': True, 'truncated': True, 'raw_refs': []}
-    def api(path):
-        if '/events?' in path:
-            return [record]
-        assert not path.endswith('/report')
-        return {'status': 'running', 'live_owned': False,
-                'available_checks': {
-                    'flag': {'verdict': 'confirmed', 'predicate': 'exact flag', 'reason': 'match'},
-                    'replay': {'verdict': 'not_evaluated', 'reason': 'not_started'},
-                },
-                'budgets': {'agent_seconds': 900},
-                'usage': {'total_tokens': 10, 'context_tokens': 5, 'context_window': 200000,
-                          'usage_reliable': False, 'cost': {'kind': 'unknown', 'value': None}}}
-    scope = {'Observer': Observer, 'ROOT': tmp_path, 'RUN_ID': 'r1', 'api': api,
-             'display': displayed.append, 'HTML': lambda value: value}
-    exec(source, scope)
-    output = capsys.readouterr().out
-    assert 'Проверка flag_check: confirmed' in output
-    assert 'Проверка script_check: not_evaluated' in output
-    assert 'Окончательный вердикт: отсутствует' in output
-    assert 'Неподтверждённое сохранённое состояние: running' in output
-    assert 'Стоимость: нет данных' in output
-    assert '<details>' in displayed[-1]
-    assert '<script>' not in displayed[-1] and '&lt;script&gt;claim&lt;/script&gt;' in displayed[-1]
-    assert 'x' * 1000 in displayed[-1]
-    assert 'не независимые доказательства' in displayed[-1]
+emit('tool_execution_start', toolName='read_sample', toolCallId='r1')
+emit('tool_execution_end', toolCallId='r1', result={'content': [
+    {'type': 'text', 'text': Path('sample.txt').read_text()}]})
+if Path.cwd().parents[2].joinpath('expect-live').exists():
+    deadline = time.monotonic() + 3
+    while not Path('observed').exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit('tool observation did not arrive during the run')
+        time.sleep(0.01)
+emit('message_end', message={'role': 'assistant', 'content': [
+    {'type': 'thinking', 'thinking': 'Reasoning with secret-sample-value'},
+    {'type': 'text', 'text': 'The library opens at 9 am.'}]})
+""", encoding="utf-8")
+    pi.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    if available:
+        (tmp_path / "expect-live").touch()
+    spans = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            [span] = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            spans.append(span)
+            if span["name"] == "read_sample":
+                (tmp_path / "runs" / "langfuse-sample" / span["traceId"] / "observed").touch()
+            self.send_response(200 if available else 503)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("LANGFUSE_BASE_URL", base)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            run = launch_sample(tmp_path)
+            path = run["report_path"]
+            deadline = time.monotonic() + 5
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            report = json.loads(path.read_text(encoding="utf-8"))
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert run["trace_url"] == f"{base}/project/sample-project/traces/{run['run_id']}"
+    assert report["ok"] and report["answer"] == "The library opens at 9 am."
+    assert "secret-sample-value" in path.with_name("pi.jsonl").read_text()
+    if available:
+        assert not report["warnings"]
+        assert {span["traceId"] for span in spans} == {run["run_id"]}
+        assert [span["name"] for span in spans][1:] == ["read_sample", "Model response", "Result"]
+        assert all(span["parentSpanId"] == spans[0]["spanId"] for span in spans[1:])
+        assert "Reasoning with [REDACTED]" in json.dumps(spans)
+        assert "secret-sample-value" not in json.dumps(spans)
+    else:
+        assert report["warnings"] == ["Langfuse: HTTP 503"]
+        assert len(spans) == 1
