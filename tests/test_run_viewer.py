@@ -2,6 +2,7 @@
 import json
 import importlib
 from pathlib import Path
+import threading
 
 from pipeline.notebook import Observer, short, summary
 from pipeline.config import Config
@@ -39,7 +40,6 @@ def test_notebook_observation_uses_terminal_view_not_raw_event_dump():
     assert '/events?after=0' not in source
     assert 'print(json.dumps' not in source
     assert any("/stop'" in ''.join(c['source']) for c in notebook['cells'])
-    assert all(not c.get('outputs') for c in notebook['cells'])
     for cell in notebook['cells']:
         if cell['cell_type'] == 'code':
             compile(''.join(cell['source']), 'notebook', 'exec')
@@ -153,6 +153,27 @@ def test_state_exposes_only_display_metadata(tmp_path):
     assert 'secret' not in str(state)
 
 
+def test_status_poll_survives_concurrent_ownership_removal(tmp_path):
+    class CompletingThreads(dict):
+        def __contains__(self, key):
+            present = super().__contains__(key)
+            self.pop(key, None)  # Completion between membership and indexed lookup.
+            return present
+
+        def get(self, key, default=None):
+            thread = super().get(key, default)
+            self.pop(key, None)  # Completion after an atomic lookup retains the reference.
+            return thread
+
+    write_json(tmp_path / 'r1/status.json', {'status': 'done', 'stage': 'done'})
+    runner = Runner(Config('p', 'm', runs_dir=tmp_path))
+    runner._threads = CompletingThreads(r1=threading.Thread())
+    state = runner.state('r1')
+    assert state['status'] == 'done'
+    assert state['live_owned'] is False
+    assert not runner._threads
+
+
 def test_saved_events_remain_readable_without_report(tmp_path, capsys):
     write_json(tmp_path / 'status.json', {'status': 'running', 'stage': 'agent.running'})
     write_json(tmp_path / 'checks/flag.json',
@@ -211,8 +232,9 @@ def test_summary_separates_verdict_attempts_usage_and_stop_reason():
             ],
         },
         'milestones': {'reason': 'no_milestones', 'checks': []},
-        'budgets': {'limits': {'token_budget': 200000}},
-        'usage': {'total_tokens': 123, 'token_budget': 200000, 'usage_reliable': False,
+        'budgets': {'limits': {'agent_seconds': 900}},
+        'usage': {'total_tokens': 123, 'context_tokens': 100, 'context_window': 200000,
+                  'usage_reliable': False,
                   'cost': {'kind': 'unknown', 'value': None}},
     }
     output = '\n'.join(summary({'status': 'done'}, report))
@@ -222,7 +244,7 @@ def test_summary_separates_verdict_attempts_usage_and_stop_reason():
     assert 'Итог основан на попытке: replay-2' in output
     assert 'Очистка (отдельно от вердикта)' in output
     assert 'не предусмотрены задачей' in output
-    assert '123 / 200000' in output and 'нижняя граница' in output
+    assert '100 / 200000' in output and '123 токенов' in output and 'нижняя граница' in output
     assert 'Стоимость: нет данных' in output
     assert 'reward' not in output.lower() and 'score' not in output.lower()
     report['solution']['solved'] = True
@@ -256,6 +278,19 @@ def test_event_contract_full_disclosure_and_missing_raw(tmp_path):
     assert 'Исходное свидетельство отсутствует' in observer.details_html()
 
 
+def test_event_contract_preserves_sandbox_output_truncation(tmp_path):
+    audit = {'op': 'bash', 'output': 'retained output', 'truncated': True}
+    log = EventLog(tmp_path, 'r1')
+    try:
+        log.publish('sandbox', 'tool_exec', audit)
+    finally:
+        log.close()
+    saved = json.loads((tmp_path / 'events.jsonl').read_text())
+    assert saved['data'] == audit
+    assert saved['truncated'] is True
+    assert saved['incomplete'] is True
+
+
 def test_event_cursor_exposes_corrupt_and_unfinished_records(tmp_path):
     path = tmp_path / 'events.jsonl'
     path.write_text(json.dumps(event(1, 'agent_start')) + '\nbroken\n{"seq":2')
@@ -287,3 +322,61 @@ def test_remote_event_shape_is_unchanged(tmp_path):
     record = log.publish('runner', 'stage.prepare', {})
     log.close()
     assert set(record) == {'run_id', 'seq', 'ts', 'source', 'type', 'data'}
+
+
+def test_conversation_shows_reasoning_and_cumulative_usage_without_stream_duplicates():
+    from html.parser import HTMLParser
+
+    observer = Observer(None, 'r1')
+    observer.update([
+        event(1, 'message_start', {'message': {'role': 'assistant'}}),
+        event(2, 'message_update', {'assistantMessageEvent': {
+            'type': 'thinking_delta', 'delta': 'Inspect <route>'}}),
+    ])
+    assert 'Inspect <route>' in observer.current
+    observer.update([
+        event(3, 'message_end', {'message': {
+            'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': 'Reason <script>unsafe</script>'},
+                {'type': 'toolCall', 'name': 'bash', 'arguments': {'command': 'curl /'}},
+            ], 'usage': {'input': 10, 'cacheRead': 90, 'output': 20,
+                         'reasoning': 15, 'totalTokens': 120}}}),
+        event(4, 'message_end', {'message': {
+            'role': 'toolResult', 'toolName': 'bash',
+            'content': [{'type': 'text', 'text': 'HTTP response <html>'}]}}),
+        event(5, 'message_end', {'message': {
+            'role': 'assistant', 'content': [{'type': 'text', 'text': 'Found route'}],
+            'usage': {'input': 30, 'cacheRead': 100, 'output': 5, 'totalTokens': 135}}}),
+        event(6, 'message_update', {'assistantMessageEvent': {
+            'type': 'thinking_delta', 'delta': 'STREAM_DUPLICATE_SENTINEL'}}),
+    ])
+    observer.thinking = ''
+    observer.report = {'event_details': ['REPORT_STREAM_SENTINEL'], 'run_id': 'r1'}
+    html = observer.details_html()
+
+    class Cells(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.values = []
+            self.in_cell = False
+
+        def handle_starttag(self, tag, attrs):
+            self.in_cell = tag == 'td'
+
+        def handle_endtag(self, tag):
+            if tag == 'td':
+                self.in_cell = False
+
+        def handle_data(self, data):
+            if self.in_cell:
+                self.values.append(data)
+
+    cells = Cells()
+    cells.feed(html)
+    assert cells.values == ['1', '3', '100', '20', '15', '120',
+                            '2', '5', '130', '5', 'нет данных', '255']
+    assert 'Reason &lt;script&gt;unsafe&lt;/script&gt;' in html
+    assert '<script>' not in html
+    assert 'HTTP response &lt;html&gt;' in html and 'curl /' in html
+    assert 'STREAM_DUPLICATE_SENTINEL' not in html
+    assert 'REPORT_STREAM_SENTINEL' not in html

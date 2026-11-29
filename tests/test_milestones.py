@@ -115,6 +115,37 @@ def test_technical_errors_per_subtask(prepared, failure):
     assert all(c["verdict"] == "check_error" for c in result["checks"])
 
 
+@pytest.mark.parametrize("digest", ["missing", None, "invalid", 123, "A" * 64])
+@pytest.mark.parametrize("submission,verdict", [
+    ("marker", "confirmed"), ("wrong", "not_confirmed"), (None, "not_evaluated"),
+])
+def test_invalid_digest_does_not_mask_independent_milestone(prepared, digest, submission, verdict):
+    _, build, package = prepared
+    root = package["run_dir"]
+    if submission is not None:
+        value = (build / "secrets/probe.txt").read_bytes() if submission == "marker" else b"wrong"
+        second = (build / "secrets/second.txt").read_bytes()
+        (root / "submission/bonus_flags.txt").write_bytes(value + b"\n" + second)
+    collect(package)
+    receipt_path = root / "private/milestones.json"
+    receipt = json.loads(receipt_path.read_text())
+    if digest == "missing":
+        del receipt["expected_sha256"]["second"]
+    else:
+        receipt["expected_sha256"]["second"] = digest
+    write_json(receipt_path, receipt)
+
+    result = evaluate_milestones(package)
+    assert result["status"] == "check_error"
+    assert result["reason"] == "milestone_evidence_error"
+    assert [c["verdict"] for c in result["checks"]] == [verdict, "check_error"]
+    assert result["checks"][1]["reason"] == "milestone_evidence_error"
+    if submission is not None:
+        assert result["submissions"][0]["milestones"] == (
+            ["private-file"] if submission == "marker" else [])
+        assert result["submissions"][1]["verdict"] == "not_accepted"
+
+
 @pytest.mark.parametrize("failure", ["wrong", "missing", "link", "directory", "docker_error"])
 def test_deployment_failure_is_invalid_and_private(prepared, monkeypatch, failure):
     task, build, package = prepared

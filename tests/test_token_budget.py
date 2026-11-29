@@ -8,15 +8,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from pipeline.config import Config, ConfigError, Limits
+from pipeline.config import Config
 from pipeline.pi_rpc import PiError, PiSession
 from pipeline.runlog import EventLog
-
-
-@pytest.mark.parametrize("value", [0, -1, True, 1.5, "200000"])
-def test_token_budget_requires_positive_integer(value):
-    with pytest.raises(ConfigError, match="token_budget"):
-        Limits(token_budget=value)
 
 
 def test_session_stop_precedence_and_remote_boundary(tmp_path):
@@ -26,10 +20,10 @@ def test_session_stop_precedence_and_remote_boundary(tmp_path):
                             "url", "token", "p", "m", "off")
         session._inspect({"type": "extension_ui_request", "method": "notify", "message":
                           "PIPELINE_BUDGET:" + json.dumps({
-                              "event": "request_complete", "usage": {"stop_reason": "token_limit"}})})
+                              "event": "request_complete", "usage": {"stop_reason": "usage_unknown"}})})
         session._inspect({"type": "message_end", "message": {
             "role": "assistant", "stopReason": "error", "errorMessage": "blocked"}})
-        assert session.wait_settled(time.monotonic() + 1) == "token_limit"
+        assert session.wait_settled(time.monotonic() + 1) == "usage_unknown"
         session.submitted.set()
         assert session.wait_settled(time.monotonic() + 1) == "submitted"
         session.local = False
@@ -111,14 +105,13 @@ def pinned_session(tmp_path):
         pytest.skip("requires installed pi 1.5.2 (no model or credentials required)")
     sessions = []
     logs = []
-    def make(plans, limit=200000):
+    def make(plans):
         probe = tmp_path / "stub.ts"
         calls = tmp_path / "calls.json"
         probe.write_text(STUB.replace("PLANS", json.dumps(plans)).replace("CALLS", json.dumps(str(calls))))
         log = EventLog(tmp_path, "pinned-test")
         logs.append(log)
-        cfg = Config("openrouter", "openai/gpt-4o-mini", api_key="stub-not-a-secret",
-                     limits=Limits(token_budget=limit))
+        cfg = Config("openrouter", "openai/gpt-4o-mini", api_key="stub-not-a-secret")
         bridge = Path(__file__).resolve().parents[1] / "pipeline/extensions/sandbox_bridge.ts"
         session = PiSession(cfg, log, tmp_path, bridge, "http://unused.invalid", "unused",
                             cfg.provider, cfg.model, cfg.thinking)
@@ -143,27 +136,30 @@ def usage(session):
     return json.loads(session.usage_path.read_text())
 
 
-def test_pinned_loading_late_usage_zero_output_and_shared_limit(pinned_session):
+def test_pinned_context_window_does_not_cap_cumulative_usage(pinned_session):
     session, calls = pinned_session([
         {"usage": {"prompt_tokens": 5, "completion_tokens": 0, "cost": 0,
                    "prompt_tokens_details": {"cached_tokens": 3},
                    "completion_tokens_details": {"reasoning_tokens": 10}}},
-        {"usage": {"prompt_tokens": 3, "completion_tokens": 3, "cost": 0.25}},
-    ], limit=10)
-    session.start()  # Actual 1.5.2 executable and actual TypeScript extension loader.
-    assert usage(session)["ready"]
+        {"usage": {"prompt_tokens": 90000, "completion_tokens": 3, "cost": 0.25}},
+        {"usage": {"prompt_tokens": 90000, "completion_tokens": 3, "cost": 0.25}},
+    ])
+    session.start()
+    window = usage(session)["context_window"]
     assert session.command("set_auto_compaction", enabled=False)["success"]
     prompt_settled(session)
     first = usage(session)
     assert first["total_tokens"] == 5 and first["usage_reliable"]
     assert first["cost"] == {"kind": "provider_total", "value": 0, "currency": "USD"}
     prompt_settled(session, "tool follow-up")
-    assert session.wait_settled(time.monotonic() + 1) == "token_limit"
-    assert usage(session)["total_tokens"] == 11  # Last response may cross the soft limit.
-    assert usage(session)["cost"]["value"] == 0.25
-    prompt_settled(session, "forbidden next request")
-    assert len(json.loads(calls.read_text())) == 2
-    assert usage(session)["usage_reliable"]
+    prompt_settled(session, "another research turn")
+    state = usage(session)
+    assert state["context_window"] == window
+    assert state["context_tokens"] == 90003 < window < state["total_tokens"]
+    assert state["total_tokens"] == 180011
+    assert state["stop_reason"] is None and state["usage_reliable"]
+    assert state["cost"]["value"] == 0.5
+    assert len(json.loads(calls.read_text())) == 3
 
 
 @pytest.mark.parametrize("plan", [
@@ -187,28 +183,26 @@ def test_pinned_unknown_blocks_next_request_without_transport_retries(pinned_ses
     assert state["cost"]["kind"] == "unknown" and state["cost"]["value"] is None
 
 
-@pytest.mark.parametrize("limit", [40, 100])
-def test_pinned_native_compaction_uses_same_budget(pinned_session, limit):
+def test_pinned_auto_compaction_reduces_context_without_resetting_totals(pinned_session):
     text = "context " * 16000
     session, calls = pinned_session([
-        {"text": text, "usage": {"prompt_tokens": 10, "completion_tokens": 10}},
-        {"text": "ok", "usage": {"prompt_tokens": 10, "completion_tokens": 10}},
-        {"text": "summary", "usage": {"prompt_tokens": 59, "completion_tokens": 1}},
-    ], limit=limit)
+        {"text": text, "usage": {"prompt_tokens": 10000, "completion_tokens": 10}},
+        {"text": "ok", "usage": {"prompt_tokens": 127000, "completion_tokens": 10}},
+        {"text": "summary", "usage": {"prompt_tokens": 5000, "completion_tokens": 100}},
+        {"text": "continued", "usage": {"prompt_tokens": 6000, "completion_tokens": 10}},
+    ])
     session.start()
-    assert session.command("set_auto_compaction", enabled=False)["success"]
+    window = usage(session)["context_window"]
     prompt_settled(session, "first research turn")
-    # Keep the second user turn, so native compaction needs exactly one history summary.
     prompt_settled(session, text)
-    compacted = session.command("compact", timeout=30)
+    prompt_settled(session, "research after compaction")
     state = usage(session)
-    assert compacted["success"] is (limit == 100), compacted
-    assert state["requests"] == (3 if limit == 100 else 2)
-    assert state["total_tokens"] == limit and state["stop_reason"] == "token_limit"
-    # Another compaction must be blocked at the same boundary, not reset the ledger.
-    session.command("compact", timeout=30)
-    prompt_settled(session, "tool-follow-up after compaction")
-    assert len(json.loads(calls.read_text())) == (3 if limit == 100 else 2)
+    assert state["requests"] == 4
+    assert state["total_tokens"] == 148130 > window
+    assert state["context_tokens"] == 6010 < 127010
+    assert state["context_window"] == window
+    assert state["stop_reason"] is None
+    assert len(json.loads(calls.read_text())) == 4
 
 
 def test_missing_extension_readiness_never_starts_research(pinned_session, monkeypatch):

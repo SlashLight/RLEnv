@@ -26,8 +26,8 @@ def test_local_observation_cell_discloses_saved_checks_and_escaped_details(tmp_p
                     'flag': {'verdict': 'confirmed', 'predicate': 'exact flag', 'reason': 'match'},
                     'replay': {'verdict': 'not_evaluated', 'reason': 'not_started'},
                 },
-                'budgets': {'token_budget': 200000},
-                'usage': {'total_tokens': 10, 'token_budget': 200000,
+                'budgets': {'agent_seconds': 900},
+                'usage': {'total_tokens': 10, 'context_tokens': 5, 'context_window': 200000,
                           'usage_reliable': False, 'cost': {'kind': 'unknown', 'value': None}}}
     scope = {'Observer': Observer, 'ROOT': tmp_path, 'RUN_ID': 'r1', 'api': api,
              'display': displayed.append, 'HTML': lambda value: value}
