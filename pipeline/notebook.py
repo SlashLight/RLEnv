@@ -61,8 +61,9 @@ def summary(state, report=None):
         context = ["нет данных" if usage.get(key) is None else str(usage[key])
                    for key in ("context_tokens", "context_window")]
         lines.append("Контекст модели (оценка pi): " + " / ".join(context))
-        lines.append(f"Суммарный расход: {usage.get('total_tokens', 'нет данных')} токенов "
-                     f"· расход {reliable}")
+        tokens = usage.get("total_tokens")
+        lines.append("Суммарный расход: " + ("нет данных" if tokens is None else
+                     f"{tokens} токенов · расход {reliable}"))
         cost = usage.get("cost") or {}
         value = cost.get("value")
         lines.append("Стоимость: " + ("нет данных" if value is None else
