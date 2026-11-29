@@ -24,7 +24,7 @@ from .pi_rpc import PiError, PiSession
 from .replay import DockerReplayEnvironment
 from .runlog import EventCursor, EventLog, read_events
 from .sandbox import Sandbox
-from .task import Task, generate_flag, load_task, prepare_agent_workspace, prepare_build_context
+from .task import Task, TaskError, generate_flag, load_task, prepare_agent_workspace, prepare_build_context
 from .util import copy_tree, read_json, sha256_file, tree_manifest, utcnow, write_json
 
 PIPELINE_DIR = Path(__file__).parent
@@ -131,6 +131,9 @@ class Runner:
     def start(self, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         overrides = dict(overrides or {})
         remote_options = overrides.pop("remote", None)
+        if remote_options is not None and "task_id" in overrides:
+            raise RunnerError("task_id cannot be combined with remote")
+        task_id = overrides.pop("task_id", "my-flask-app")
         if remote_options is not None:
             try:
                 remote_options = remote.validate_options(remote_options)
@@ -144,12 +147,17 @@ class Runner:
             if self._busy or self._closing:
                 raise RunnerError("runner is busy or shutting down; only one operation at a time")
             cfg = dataclasses.replace(self.cfg, **overrides)
+            if remote_options is None:
+                try:
+                    load_task(task_id, cfg.tasks_dir)
+                except TaskError as exc:
+                    raise RunnerError(str(exc)) from exc
             run_id = new_run_id()
             run_dir = cfg.runs_dir / run_id
             run_dir.mkdir(parents=True)
             self._active = run_id
             self._stop_events[run_id] = threading.Event()
-            thread = threading.Thread(target=self._execute_owned, args=(run_id, cfg, remote_options),
+            thread = threading.Thread(target=self._execute_owned, args=(run_id, cfg, remote_options, task_id),
                                       name=f"run-{run_id}", daemon=False)
             self._threads[run_id] = thread
             write_json(run_dir / "status.json", {
@@ -200,7 +208,8 @@ class Runner:
             }
         if run_id in self._deadlines and status.get("status") == "running":
             status["remaining_seconds"] = max(0, round(self._deadlines[run_id] - time.monotonic(), 1))
-        status["live_owned"] = run_id in self._threads and self._threads[run_id].is_alive()
+        thread = self._threads.get(run_id)
+        status["live_owned"] = thread is not None and thread.is_alive()
         if passport_path.exists():
             status["budgets"] = passport.get("limits", {})
         usage_path = run_dir / "usage.json"
@@ -279,9 +288,10 @@ class Runner:
             self._idle.notify_all()
 
     def _execute_owned(self, run_id: str, cfg: Config,
-                       remote_options: dict[str, str] | None) -> None:
+                       remote_options: dict[str, str] | None,
+                       task_id: str = "my-flask-app") -> None:
         try:
-            self._execute(run_id, cfg, remote_options)
+            self._execute(run_id, cfg, remote_options, task_id)
         finally:
             with self._lock:
                 self._threads.pop(run_id, None)
@@ -331,7 +341,8 @@ class Runner:
         (run_dir / "report.md").write_text(render_markdown(report), encoding="utf-8")
 
     def _execute(self, run_id: str, cfg: Config,
-                 remote_options: dict[str, str] | None = None) -> None:
+                 remote_options: dict[str, str] | None = None,
+                 task_id: str = "my-flask-app") -> None:
         run_dir = cfg.runs_dir / run_id
         status: dict[str, Any] = read_json(run_dir / "status.json")
         log = EventLog(run_dir, run_id, cfg.event_limit_bytes,
@@ -396,7 +407,6 @@ class Runner:
             prep_started = time.monotonic()
             prep_deadline = prep_started + cfg.limits.prepare_seconds
             stage("prepare")
-            task_id = "my-flask-app"
             task = (remote.remote_task(run_dir) if remote_options is not None
                     else load_task(task_id, cfg.tasks_dir))
             flag = (remote_options["expected_flag"] if remote_options is not None
@@ -539,9 +549,8 @@ class Runner:
                 stop_reason = {"kind": "user_stop", "detail": "stopped by the researcher"}
             elif outcome == "settled":
                 stop_reason = {"kind": "agent_settled", "detail": "pi had no automatic work left"}
-            elif outcome in {"token_limit", "usage_unknown"}:
-                stop_reason = {"kind": outcome if outcome == "token_limit" else "infra_error",
-                               "detail": outcome}
+            elif outcome == "usage_unknown":
+                stop_reason = {"kind": "infra_error", "detail": outcome}
             elif outcome == "time_limit":
                 stop_reason = {"kind": "time_limit",
                                "detail": f"agent limit of {cfg.limits.agent_seconds:g}s reached"}

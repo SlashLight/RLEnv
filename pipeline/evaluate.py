@@ -521,12 +521,15 @@ def evaluate(run_dir: Path, *, replay_env_factory: Callable[[], ReplayEnvironmen
             evidence_dir = run_dir / "checks" / "replay" / attempt_id
             env = None
             factory_error = None
+            script_check = check_script(package, None, replay_timeout, new_flag or "", evidence_dir)
             try:
-                if execute_replay and replay_env_factory is not None:
+                if (execute_replay and replay_env_factory is not None
+                        and script_check["reason"] == "replay_not_run"):
                     env = replay_env_factory()
             except Exception as exc:
                 factory_error = exc
-            script_check = check_script(package, env, replay_timeout, new_flag or "", evidence_dir)
+            if env is not None:
+                script_check = check_script(package, env, replay_timeout, new_flag or "", evidence_dir)
             if factory_error is not None:
                 script_check.update(verdict=CHECK_ERROR, reason="environment_error",
                                     explanation=f"Replay creation failed: {factory_error}",
@@ -586,6 +589,8 @@ def evaluate(run_dir: Path, *, replay_env_factory: Callable[[], ReplayEnvironmen
         try:
             report["observations"] = read_json(observation_path) if observation_path.exists() else {
                 "status": "available" if (run_dir / "observations.md").is_file() else "missing"}
+            if not isinstance(report["observations"], dict):
+                raise ValueError("Observation receipt must be an object.")
         except (OSError, ValueError):
             report["observations"] = {"status": "unknown"}
         if (run_dir / "observations.md").is_file():

@@ -66,7 +66,8 @@ class EventLog:
                 "data": payload,
             }
             if self.local_contract:
-                event.update(schema=EVENT_SCHEMA, raw_refs=[], truncated=False,
+                event.update(schema=EVENT_SCHEMA, raw_refs=[],
+                             truncated=isinstance(payload, dict) and payload.get("truncated") is True,
                              incomplete=bool(self.recording_errors))
             if "raw_line" in extra:
                 raw_line = extra.pop("raw_line")
