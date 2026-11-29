@@ -321,12 +321,19 @@ def test_replay_negative_outcomes(tmp_path, result, verdict, reason):
     assert report["solution"]["status"] == "not_confirmed"
 
 
-def test_missing_script_does_not_start_a_replay(tmp_path):
+@pytest.mark.parametrize("factory_fails", [False, True])
+def test_missing_script_does_not_start_a_replay(tmp_path, factory_fails):
+    from pipeline.docker import DockerError
     run_dir = make_package(tmp_path, flag=EXPECTED.encode(), extra_files={"notes.md": "x"})
     env = FakeEnv(result=ReplayResult(0, NEW_FLAG, "", 1, ["python"]))
-    report = run_eval(run_dir, env)
+    def factory():
+        if factory_fails:
+            raise DockerError("daemon unavailable")
+        return env
+    report = evaluate(run_dir, replay_env_factory=factory, new_flag=NEW_FLAG)
     assert report["script_check"]["verdict"] == "not_confirmed"
     assert report["script_check"]["reason"] == "script_missing"
+    assert report["solution"]["solved"] is False
     assert env.prepared_with is None
     assert env.ran is False
 
@@ -519,6 +526,20 @@ def test_local_report_has_no_scores_and_discloses_full_escaped_events(tmp_path):
     assert "<script>" not in markdown and "&lt;script&gt;" in markdown
     assert report["usage"]["total_tokens"] == 0 and report["usage"]["cost"] is None
     assert "[Read observations](observations.md)" in markdown
+
+
+@pytest.mark.parametrize("receipt", [None, []])
+@pytest.mark.parametrize("has_notes", [False, True])
+def test_invalid_observation_metadata_does_not_change_verdicts(tmp_path, receipt, has_notes):
+    run = make_package(tmp_path, flag=EXPECTED.encode(), script="pass")
+    write_json(run / "observations.json", receipt)
+    if has_notes:
+        (run / "observations.md").write_text("Claims, not evidence")
+    report = run_eval(run, FakeEnv(result=ReplayResult(0, NEW_FLAG, "", 1, ["python"])))
+    assert report["solution"]["solved"] is True
+    assert report["observations"]["status"] == "unknown"
+    assert report["observations"].get("path") == ("observations.md" if has_notes else None)
+    assert "Status: `unknown`." in (run / "report.md").read_text()
 
 
 @pytest.mark.parametrize("task_state", [

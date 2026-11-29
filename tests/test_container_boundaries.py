@@ -73,6 +73,54 @@ def test_replay_uses_proven_child_exit_not_docker_cli_code(tmp_path, monkeypatch
     assert not result.timed_out
 
 
+@pytest.mark.parametrize('receipt_kind', ['valid', 'missing', 'malformed'])
+@pytest.mark.parametrize('oom', [False, True])
+def test_replay_oom_preserves_receipt_evidence(tmp_path, monkeypatch, receipt_kind, oom):
+    from pipeline.replay import _SYNTAX_PREFIX
+
+    submission = tmp_path / 'submission'
+    submission.mkdir()
+    (submission / 'solution.py').write_text('pass')
+    env = DockerReplayEnvironment(Config('p', 'm'), Mock(), tmp_path)
+    syntax = {'verdict': 'valid', 'parser': 'compile'}
+    receipt = {
+        'exit_code': -9, 'timed_out': False, 'syntax_check': syntax,
+        'stdout_b64': base64.b64encode(b'captured output').decode(),
+        'stderr_b64': base64.b64encode(b'OOM diagnostic').decode(),
+        'stdout_truncated': True, 'stderr_truncated': True,
+    }
+    wire = {
+        'valid': (_SYNTAX_PREFIX + json.dumps(receipt)).encode(),
+        'missing': b'',
+        'malformed': (_SYNTAX_PREFIX + '{"exit_code": "untrusted"}').encode(),
+    }[receipt_kind]
+    monkeypatch.setattr('pipeline.replay.run_bounded',
+                        Mock(return_value=ProcessResult(137 if oom else 0, wire, b'')))
+    state = {'Status': 'exited', 'ExitCode': 137 if oom else 0,
+             'Error': '', 'OOMKilled': oom}
+    monkeypatch.setattr(docker, 'docker',
+                        Mock(return_value=ProcessResult(0, json.dumps(state).encode(), b'')))
+
+    result = env.run(submission, 'http://task', 1)
+
+    assert result.oom_killed is oom
+    assert result.environment['container_state'] == state
+    assert not result.infrastructure_error
+    if receipt_kind == 'valid':
+        assert result.exit_code == (137 if oom else -9)
+        assert result.stdout == 'captured output'
+        assert result.stderr == 'OOM diagnostic'
+        assert result.syntax_check == syntax
+        assert result.stdout_truncated and result.stderr_truncated
+        assert not result.check_error
+    elif oom:
+        assert result.exit_code == 137
+        assert not result.check_error
+    else:
+        assert result.exit_code is None
+        assert result.check_error
+
+
 @pytest.mark.parametrize('root_kind', ['directory', 'symlink', 'missing', 'daemon_error'])
 def test_submission_snapshot_from_stopped_container(tmp_path, monkeypatch, root_kind):
     log = EventLog(tmp_path / 'run', 'r1')
